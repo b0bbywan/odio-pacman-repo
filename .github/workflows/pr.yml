@@ -42,3 +42,11 @@ jobs:
 
   build-aur:
     uses: ./.github/workflows/build-aur.yml
+
+  # No secrets: pull requests are signed with a temporary key.
+  assemble:
+    needs: build-aur
+    uses: ./.github/workflows/assemble.yml
+    with:
+      publish: false
+      has_builds: ${{ needs.build-aur.outputs.has_builds }}

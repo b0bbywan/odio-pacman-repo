@@ -7,6 +7,7 @@
 # Subcommands:
 #   plan        print the AUR builds whose version is not published yet
 #   download    fetch every package and check it against its release
+#   build       sign the packages and create the pacman databases
 #
 # Run `build-pacman-repo.sh <subcommand> --help` for per-subcommand options.
 
@@ -44,6 +45,7 @@ Usage: build-pacman-repo.sh <subcommand> [options]
 Subcommands:
   plan        Print the missing AUR builds as a GitHub Actions matrix
   download    Fetch every package and check it against its release
+  build       Sign the packages and create the pacman databases
 
 Environment:
   GH_OWNER      GitHub owner of the repositories (default: b0bbywan)
@@ -57,6 +59,12 @@ EOF
 # ---------- helpers ----------
 
 declare -A PIN_COMMIT=() PIN_VERSION=()
+
+# For directories that get emptied: refuse one that contains this repository.
+require_outside_repository() {
+  [[ "${ROOT}/" != "${1%/}/"* ]] \
+    || die "$1 contains this repository, and would be emptied"
+}
 
 # Print the architectures of an AUR package. Returns 1 for any other name.
 aur_archs() {
@@ -262,8 +270,7 @@ cmd_download() {
   done
 
   pkgs_dir="$(realpath -m -- "${pkgs_dir}")"
-  [[ "${ROOT}/" != "${pkgs_dir%/}/"* ]] \
-    || die "download: ${pkgs_dir} contains this repository, and would be emptied"
+  require_outside_repository "${pkgs_dir}"
 
   load_pins "${pins}"
 
@@ -335,10 +342,139 @@ cmd_download() {
   done < <(find "${pkgs_dir}" -mindepth 1 -maxdepth 1 -print0)
 }
 
+# ---------- build ----------
+
+cmd_build_help() {
+  cat <<EOF
+Usage: build-pacman-repo.sh build --gpg-key-id <FINGERPRINT> [options]
+
+Creates <site-dir>/<arch>/ for x86_64 and aarch64, with the signed packages
+and an unsigned "odio" database, and exports the public key to key.gpg. Then
+verifies every signature and the contents of both databases.
+
+Needs repo-add and bsdtar, from Arch. <site-dir> IS DELETED FIRST.
+
+Options:
+  --gpg-key-id FPR   Signing key, without a passphrase (required)
+  --pkgs-dir DIR     Packages from 'download' (default: ./pkgs)
+  --site-dir DIR     Output directory (default: ./site)
+EOF
+}
+
+# Print the only file of a package for an architecture. Its metadata must
+# match its name, or a file could bring in another package.
+#   $1 directory   $2 package   $3 arch
+find_package() {
+  local path version info expected
+  local -a found=()
+  for path in "$1/$2-"*"-$3.pkg.tar.zst"; do
+    version="${path##*/"$2"-}"
+    version="${version%"-$3.pkg.tar.zst"}"
+    if [ -f "${path}" ] && [ ! -L "${path}" ] && [[ "${version}" =~ ^[^-]+-[^-]+$ ]]; then
+      found+=("${path}")
+    fi
+  done
+  [ "${#found[@]}" -eq 1 ] \
+    || die "$2: expected one $3 package in $1, found ${#found[@]}"
+
+  path="${found[0]}"
+  info="$(bsdtar -xOqf "${path}" .PKGINFO)" || die "cannot read ${path##*/}"
+  expected="$(awk -F ' = ' '
+    $1 == "pkgname" || $1 == "pkgver" || $1 == "arch" { value[$1] = value[$1] $2 }
+    END { print value["pkgname"] "-" value["pkgver"] "-" value["arch"] ".pkg.tar.zst" }
+  ' <<< "${info}")"
+  [ "${path##*/}" = "${expected}" ] \
+    || die "${path##*/} contains ${expected%.pkg.tar.zst}"
+  echo "${path}"
+}
+
+# Verify the site as a client would, with nothing but its key.gpg.
+verify_site() {
+  local site_dir="$1" names="$2" home arch path found
+  home="$(mktemp -d)"
+  gpg --homedir "${home}" --batch --quiet --import "${site_dir}/key.gpg"
+  for arch in x86_64 aarch64; do
+    for path in "${site_dir}/${arch}"/*.pkg.tar.zst; do
+      gpg --homedir "${home}" --batch --quiet --verify "${path}.sig" "${path}" \
+        || die "bad signature: ${path}"
+    done
+    found="$(bsdtar -xOf "${site_dir}/${arch}/odio.db" '*/desc' \
+      | awk '/^%NAME%$/ { getline; print }' | LC_ALL=C sort)"
+    [ "${found}" = "${names}" ] \
+      || die "unexpected packages in the ${arch} database: ${found//$'\n'/ }"
+  done
+  gpgconf --homedir "${home}" --kill all
+  rm -rf -- "${home}"
+}
+
+cmd_build() {
+  local key="" pkgs_dir="./pkgs" site_dir="./site"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --gpg-key-id) [ $# -ge 2 ] || die "build: $1 requires a value"; key="$2"; shift 2 ;;
+      --pkgs-dir)   [ $# -ge 2 ] || die "build: $1 requires a value"; pkgs_dir="$2"; shift 2 ;;
+      --site-dir)   [ $# -ge 2 ] || die "build: $1 requires a value"; site_dir="$2"; shift 2 ;;
+      -h|--help)    cmd_build_help; return 0 ;;
+      *) die "build: unknown option: $1" ;;
+    esac
+  done
+  [ -n "${key}" ] || die "build: --gpg-key-id is required"
+
+  local tool
+  for tool in repo-add bsdtar gpg; do
+    command -v "${tool}" > /dev/null || die "build: ${tool} not found in PATH"
+  done
+
+  pkgs_dir="$(realpath -- "${pkgs_dir}")"
+  site_dir="$(realpath -m -- "${site_dir}")"
+  require_outside_repository "${site_dir}"
+  [[ "${pkgs_dir}/" != "${site_dir%/}/"* ]] \
+    || die "${site_dir} contains the packages, and would be deleted"
+
+  # First check every package, so that nothing is signed if one is wrong.
+  local entry name archs arch path names=""
+  local -a x86_64=() aarch64=()
+  for entry in "${PACKAGES[@]}"; do
+    IFS=: read -r name _ _ archs <<< "${entry}"
+    names+="${name}"$'\n'
+    for arch in ${archs}; do
+      path="$(find_package "${pkgs_dir}" "${name}" "${arch}")" || exit 1
+      case "${arch}" in
+        x86_64)  x86_64+=("${path}") ;;
+        aarch64) aarch64+=("${path}") ;;
+        any)     x86_64+=("${path}"); aarch64+=("${path}") ;;
+      esac
+    done
+  done
+  names="$(LC_ALL=C sort <<< "${names%$'\n'}")"
+
+  rm -rf -- "${site_dir}"
+  mkdir -p "${site_dir}/x86_64" "${site_dir}/aarch64"
+  cp -- "${x86_64[@]}" "${site_dir}/x86_64/"
+  cp -- "${aarch64[@]}" "${site_dir}/aarch64/"
+
+  local dir file
+  for arch in x86_64 aarch64; do
+    dir="${site_dir}/${arch}"
+    for path in "${dir}"/*.pkg.tar.zst; do
+      gpg --batch --yes --no-armor --local-user "${key}" --detach-sign "${path}"
+    done
+
+    repo-add --quiet "${dir}/odio.db.tar.gz" "${dir}"/*.pkg.tar.zst
+    # GitHub Pages does not serve symlinks.
+    for file in odio.db odio.files; do
+      cp --remove-destination -- "${dir}/${file}.tar.gz" "${dir}/${file}"
+    done
+  done
+
+  gpg --batch --armor --export "${key}" > "${site_dir}/key.gpg"
+  verify_site "${site_dir}" "${names}"
+}
+
 # ---------- dispatch ----------
 
 case "${1:-}" in
-  plan|download)
+  plan|download|build)
     cmd="$1"; shift
     "cmd_${cmd}" "$@"
     ;;
