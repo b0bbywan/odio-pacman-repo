@@ -1,0 +1,118 @@
+name: Assemble repository (reusable)
+
+# fetch restores the package cache, without the signing key. A crafted cache
+# could replace any file in its job, so assemble never restores it, and checks
+# every package again before signing.
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: "Sign with the real key, and take AUR packages from their releases"
+        type: boolean
+        required: true
+      has_builds:
+        description: "'true' if build-aur.yml built packages in this run"
+        type: string
+        required: true
+    secrets:
+      GPG_PRIVATE_KEY:
+        description: "Signing key without a passphrase, only for publishing"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: Fetch packages
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed github-cli jq
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Keeps the download counters of the releases honest.
+      - uses: actions/cache@v6
+        with:
+          path: pkgs
+          key: pkgs-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            pkgs-
+
+      - name: Get the AUR packages built in this run
+        if: ${{ !inputs.publish && inputs.has_builds == 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          pattern: aur-*
+          path: aur-out
+          merge-multiple: true
+
+      - name: Download packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/build-pacman-repo.sh download ${{ !inputs.publish && '--aur-dir aur-out' || '' }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkgs
+          path: pkgs/
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    name: Sign and assemble
+    needs: fetch
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed github-cli jq
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: pkgs
+          path: pkgs
+
+      - name: Get the AUR packages built in this run
+        if: ${{ !inputs.publish && inputs.has_builds == 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          pattern: aur-*
+          path: aur-out
+          merge-multiple: true
+
+      - name: Check every package again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/build-pacman-repo.sh download ${{ !inputs.publish && '--aur-dir aur-out' || '' }}
+
+      - name: Set up the signing key
+        id: key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          fingerprint="$(scripts/setup-signing-key.sh ${{ inputs.publish && '--expect ED247AB368133B5802AF85FBB746A87BDD1FFD2F' || '--temporary' }})"
+          echo "fingerprint=${fingerprint}" >> "$GITHUB_OUTPUT"
+
+      - name: Build repository
+        env:
+          FINGERPRINT: ${{ steps.key.outputs.fingerprint }}
+        run: scripts/build-pacman-repo.sh build --gpg-key-id "$FINGERPRINT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: site/
+          if-no-files-found: error
+          retention-days: 7

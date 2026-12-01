@@ -16,6 +16,7 @@ if ! command -v makepkg > /dev/null || [ "$(id -u)" -ne 0 ]; then
 fi
 
 BUILD_AUR="${ROOT}/scripts/build-aur-package.sh"
+BUILD_REPO="${ROOT}/scripts/build-pacman-repo.sh"
 id builder > /dev/null 2>&1 || useradd -m builder
 
 # ---------- fixtures ----------
@@ -202,6 +203,149 @@ RECIPE
   assert_eq "" "$(ls -A "${T}/out" 2> /dev/null)"
 }
 
+# ---------- build-pacman-repo.sh build ----------
+
+# make_package <file> <name> <version> <arch>
+make_package() {
+  local dir="${T}/package"
+  rm -rf "${dir}"
+  mkdir -p "${dir}/usr/share/$2"
+  touch "${dir}/usr/share/$2/file"
+  cat > "${dir}/.PKGINFO" <<INFO
+pkgname = $2
+pkgbase = $2
+pkgver = $3
+pkgdesc = Test package
+url = https://example.com
+builddate = 1700000000
+packager = Test
+size = 0
+arch = $4
+license = MIT
+INFO
+  tar --zstd -cf "$1" -C "${dir}" .PKGINFO usr
+}
+
+# Create the 15 packages that download provides, and a signing key.
+setup_repo() {
+  local name arch
+  mkdir -p "${T}/pkgs"
+  for name in odio-api odioctl mpd-discplayer qbzd odio-kiosk snapcast; do
+    for arch in x86_64 aarch64; do
+      make_package "${T}/pkgs/${name}-1.0-1-${arch}.pkg.tar.zst" "${name}" 1.0-1 "${arch}"
+    done
+  done
+  for name in snapclientmpris mpd2mpris python-snapcast; do
+    make_package "${T}/pkgs/${name}-1.0-1-any.pkg.tar.zst" "${name}" 1.0-1 any
+  done
+  export GNUPGHOME="${T}/gnupg"
+  mkdir -m 700 "${GNUPGHOME}"
+  KEY="$("${ROOT}/scripts/setup-signing-key.sh" --temporary 2> /dev/null)"
+}
+
+run_build_repo() {
+  run "${BUILD_REPO}" build --gpg-key-id "${KEY}" --pkgs-dir "${T}/pkgs" --site-dir "${T}/site"
+}
+
+build_creates_site() {
+  local arch file
+  setup_repo
+  run_build_repo
+  assert_succeeds
+  for arch in x86_64 aarch64; do
+    assert_eq 9 "$(find "${T}/site/${arch}" -name '*.pkg.tar.zst' | wc -l)"
+    assert_eq 9 "$(find "${T}/site/${arch}" -name '*.pkg.tar.zst.sig' | wc -l)"
+    # Only packages for this architecture, or for any.
+    assert_eq 0 "$(find "${T}/site/${arch}" -name '*.pkg.tar.zst' \
+      ! -name "*-${arch}.*" ! -name '*-any.*' | wc -l)"
+    for file in "${arch}/odio.db" "${arch}/odio.files" key.gpg; do
+      [ -s "${T}/site/${file}" ] || fail "missing or empty: ${file}"
+    done
+  done
+  assert_eq "" "$(find "${T}/site" -type l)"
+  assert_eq "" "$(find "${T}/site" -name 'odio.*.sig')"
+}
+
+build_databases_are_complete() {
+  local arch
+  setup_repo
+  run_build_repo
+  assert_succeeds
+  for arch in x86_64 aarch64; do
+    assert_eq "mpd-discplayer
+mpd2mpris
+odio-api
+odio-kiosk
+odioctl
+python-snapcast
+qbzd
+snapcast
+snapclientmpris" "$(bsdtar -xOf "${T}/site/${arch}/odio.db" '*/desc' \
+      | awk '/^%NAME%$/ { getline; print }' | LC_ALL=C sort)"
+  done
+}
+
+build_signatures_verify() {
+  local sig count=0
+  setup_repo
+  run_build_repo
+  assert_succeeds
+  export GNUPGHOME="${T}/gnupg-client"
+  mkdir -m 700 "${GNUPGHOME}"
+  gpg --batch --quiet --import "${T}/site/key.gpg"
+  assert_eq "" "$(gpg --batch --with-colons --list-secret-keys)"
+  while IFS= read -r sig; do
+    gpg --batch --quiet --verify "${sig}" "${sig%.sig}" 2> /dev/null \
+      || fail "bad signature: ${sig}"
+    count=$((count + 1))
+  done < <(find "${T}/site" -name '*.sig')
+  assert_eq 18 "${count}"
+}
+
+build_rejects_missing_package() {
+  setup_repo
+  rm "${T}/pkgs/odioctl-1.0-1-aarch64.pkg.tar.zst"
+  run_build_repo
+  assert_fails
+  assert_contains "${ERR}" odioctl
+}
+
+# A file must not bring in another package, version or architecture.
+build_rejects_mislabeled_packages() {
+  local file=snapcast-1.0-1-x86_64.pkg.tar.zst
+  setup_repo
+  make_package "${T}/pkgs/${file}" glibc 1.0-1 x86_64
+  run_build_repo
+  assert_fails
+  assert_contains "${ERR}" "${file}"
+  make_package "${T}/pkgs/${file}" snapcast 9.9-1 x86_64
+  run_build_repo
+  assert_fails
+  assert_contains "${ERR}" "${file}"
+  make_package "${T}/pkgs/${file}" snapcast 1.0-1 aarch64
+  run_build_repo
+  assert_fails
+  assert_contains "${ERR}" "${file}"
+}
+
+build_starts_clean() {
+  setup_repo
+  mkdir -p "${T}/site/x86_64"
+  make_package "${T}/site/x86_64/odioctl-0.9-1-x86_64.pkg.tar.zst" odioctl 0.9-1 x86_64
+  run_build_repo
+  assert_succeeds
+  [ ! -e "${T}/site/x86_64/odioctl-0.9-1-x86_64.pkg.tar.zst" ] || fail "the old package is still there"
+}
+
+# build deletes its output directory first.
+build_refuses_to_delete_packages() {
+  setup_repo
+  run "${BUILD_REPO}" build --gpg-key-id "${KEY}" --pkgs-dir "${T}/pkgs" --site-dir "${T}"
+  assert_fails
+  assert_contains "${ERR}" "contains the packages"
+  assert_eq 15 "$(find "${T}/pkgs" -name '*.pkg.tar.zst' | wc -l)"
+}
+
 run_tests \
   prepare_sets_pkgrel \
   prepare_rejects_other_version \
@@ -212,4 +356,11 @@ run_tests \
   prepare_refuses_root \
   build_writes_one_package \
   build_rejects_options_as_dependencies \
-  build_does_not_follow_symlinks_as_root
+  build_does_not_follow_symlinks_as_root \
+  build_creates_site \
+  build_databases_are_complete \
+  build_signatures_verify \
+  build_rejects_missing_package \
+  build_rejects_mislabeled_packages \
+  build_starts_clean \
+  build_refuses_to_delete_packages

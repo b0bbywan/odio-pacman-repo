@@ -11,7 +11,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 BUILD_REPO="${ROOT}/scripts/build-pacman-repo.sh"
 PATH="${ROOT}/tests/bin:${PATH}"
-unset GH_OWNER PACMAN_REPO FAKE_GH_ERROR
+SETUP_KEY="${ROOT}/scripts/setup-signing-key.sh"
+unset GH_OWNER PACMAN_REPO FAKE_GH_ERROR GPG_PRIVATE_KEY
+# Tests that use gpg set their own, so none can reach the real keyring.
+export GNUPGHOME=/nonexistent
 
 SNAPCAST_COMMIT=1111111111111111111111111111111111111111
 PYTHON_COMMIT=2222222222222222222222222222222222222222
@@ -319,6 +322,93 @@ download_refuses_to_clean_its_repository() {
   done
 }
 
+# ---------- setup-signing-key.sh ----------
+
+# new_gnupghome <name>: use an empty GnuPG directory.
+new_gnupghome() {
+  export GNUPGHOME="${T}/$1"
+  mkdir -m 700 "${GNUPGHOME}"
+}
+
+# Create a key in the current GNUPGHOME.
+create_key() {
+  gpg --batch --quiet --passphrase '' --quick-gen-key "$1" ed25519 sign 1d 2> /dev/null
+}
+
+fingerprints() {
+  gpg --batch --with-colons --list-secret-keys 2> /dev/null | awk -F: '$1 == "fpr" { print $10 }'
+}
+
+stop_agents() {
+  local home
+  for home in "${T}"/gnupg-*; do
+    gpgconf --homedir "${home}" --kill all
+  done
+}
+
+key_accepts_expected() {
+  local expected
+  new_gnupghome gnupg-source
+  create_key one@example.com
+  expected="$(fingerprints)"
+  GPG_PRIVATE_KEY="$(gpg --batch --armor --export-secret-keys)"
+  export GPG_PRIVATE_KEY
+  new_gnupghome gnupg-target
+  run "${SETUP_KEY}" --expect "${expected}"
+  assert_succeeds
+  assert_eq "${expected}" "${OUT}"
+  assert_eq "${expected}" "$(fingerprints)"
+  stop_agents
+}
+
+key_rejects_unexpected() {
+  local first
+  new_gnupghome gnupg-source
+  create_key one@example.com
+  first="$(fingerprints)"
+  GPG_PRIVATE_KEY="$(gpg --batch --armor --export-secret-keys)"
+  export GPG_PRIVATE_KEY
+  new_gnupghome gnupg-other
+  run "${SETUP_KEY}" --expect 0000000000000000000000000000000000000000
+  assert_fails
+  assert_eq "" "${OUT}"
+  assert_contains "${ERR}" "${first}"
+
+  export GNUPGHOME="${T}/gnupg-source"
+  create_key two@example.com
+  GPG_PRIVATE_KEY="$(gpg --batch --armor --export-secret-keys)"
+  new_gnupghome gnupg-both
+  run "${SETUP_KEY}" --expect "${first}"
+  assert_fails
+  assert_eq "" "${OUT}"
+  assert_contains "${ERR}" "expected one"
+  stop_agents
+}
+
+key_requires_secret() {
+  new_gnupghome gnupg-target
+  run "${SETUP_KEY}" --expect 0000000000000000000000000000000000000000
+  assert_fails
+  assert_contains "${ERR}" GPG_PRIVATE_KEY
+  GPG_PRIVATE_KEY="" run "${SETUP_KEY}" --expect 0000000000000000000000000000000000000000
+  assert_fails
+  assert_contains "${ERR}" GPG_PRIVATE_KEY
+  assert_eq "" "$(fingerprints)"
+  stop_agents
+}
+
+key_creates_temporary() {
+  new_gnupghome gnupg-target
+  run "${SETUP_KEY}" --temporary
+  assert_succeeds
+  assert_eq "$(fingerprints)" "${OUT}"
+  assert_eq 40 "${#OUT}"
+  # Fields 6 and 7: creation and expiry dates.
+  assert_eq 86400 "$(gpg --batch --with-colons --list-secret-keys 2> /dev/null \
+    | awk -F: '$1 == "sec" { print $7 - $6 }')"
+  stop_agents
+}
+
 run_tests \
   plan_lists_missing_versions \
   plan_skips_published_versions \
@@ -334,4 +424,8 @@ run_tests \
   download_rejects_bad_digest \
   download_fails_if_arch_missing \
   download_uses_aur_dir \
-  download_refuses_to_clean_its_repository
+  download_refuses_to_clean_its_repository \
+  key_accepts_expected \
+  key_rejects_unexpected \
+  key_requires_secret \
+  key_creates_temporary
