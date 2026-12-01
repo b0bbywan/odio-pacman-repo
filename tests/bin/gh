@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Fake gh: serves fixtures from $FAKE_GH_DIR and logs every call to its "log".
+#   api/<path>.json                      response to `gh api <path>`
+#   assets/<owner>/<repo>/<tag>/<name>   file for `gh release download`
+#   issues.json                          response to `gh issue list`
+set -euo pipefail
+
+printf '%s\n' "$*" >> "${FAKE_GH_DIR}/log"
+
+if [ "${FAKE_GH_ERROR:-}" = 1 ]; then
+  # Like the real gh, the response body goes to stdout even on an error.
+  echo '{"message":"Service Unavailable","status":"503"}'
+  echo "gh: Service Unavailable (HTTP 503)" >&2
+  exit 1
+fi
+
+case "$1 ${2:-}" in
+  "api "*)
+    [ $# -eq 2 ] || { echo "fake gh: unsupported api options: $*" >&2; exit 2; }
+    if [ -f "${FAKE_GH_DIR}/api/$2.json" ]; then
+      cat "${FAKE_GH_DIR}/api/$2.json"
+    else
+      echo '{"message":"Not Found","status":"404"}'
+      echo "gh: Not Found (HTTP 404)" >&2
+      exit 1
+    fi
+    ;;
+  "release download")
+    tag="$3"; shift 3
+    repo="" pattern="" dir=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --repo)    repo="$2"; shift 2 ;;
+        --pattern) pattern="$2"; shift 2 ;;
+        --dir)     dir="$2"; shift 2 ;;
+        --clobber) shift ;;
+        *) echo "fake gh: unsupported download option: $1" >&2; exit 2 ;;
+      esac
+    done
+    src="${FAKE_GH_DIR}/assets/${repo}/${tag}/${pattern}"
+    [ -f "${src}" ] || { echo "no assets match the file pattern" >&2; exit 1; }
+    cp "${src}" "${dir}/"
+    ;;
+  "issue list")
+    if [ -f "${FAKE_GH_DIR}/issues.json" ]; then cat "${FAKE_GH_DIR}/issues.json"; else echo '[]'; fi
+    ;;
+  "release create"|"issue create") ;;
+  *) echo "fake gh: unsupported command: $*" >&2; exit 2 ;;
+esac
