@@ -1,0 +1,3 @@
+# package        AUR commit                                version
+snapcast         79fa686481565c364de708c9d3fcaccf85dfc848  0.35.0-1.1
+python-snapcast  172600827ab25821a2a26e193e88e626deb1b22c  2.3.6-1.1
