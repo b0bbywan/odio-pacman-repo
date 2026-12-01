@@ -4,7 +4,7 @@
 # Fake gh: serves fixtures from $FAKE_GH_DIR and logs every call to its "log".
 #   api/<path>.json                      response to `gh api <path>`
 #   assets/<owner>/<repo>/<tag>/<name>   file for `gh release download`
-#   issues.json                          response to `gh issue list`
+#   issues.json                          issues, with their title and state
 set -euo pipefail
 
 printf '%s\n' "$*" >> "${FAKE_GH_DIR}/log"
@@ -44,7 +44,14 @@ case "$1 ${2:-}" in
     cp "${src}" "${dir}/"
     ;;
   "issue list")
-    if [ -f "${FAKE_GH_DIR}/issues.json" ]; then cat "${FAKE_GH_DIR}/issues.json"; else echo '[]'; fi
+    # Like the real gh, only lists open issues by default.
+    filter='map(select(.state == "OPEN") | {title})'
+    [[ " $* " != *" --state all "* ]] || filter='map({title})'
+    if [ -f "${FAKE_GH_DIR}/issues.json" ]; then
+      jq "${filter}" "${FAKE_GH_DIR}/issues.json"
+    else
+      echo '[]'
+    fi
     ;;
   "release create"|"issue create") ;;
   *) echo "fake gh: unsupported command: $*" >&2; exit 2 ;;
