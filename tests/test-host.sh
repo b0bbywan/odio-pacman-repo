@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Tests that need neither pacman nor the network.
+# Tests are called by name, through run_tests.
+# shellcheck disable=SC2317,SC2329
 set -euo pipefail
 
 # shellcheck source=tests/lib.sh

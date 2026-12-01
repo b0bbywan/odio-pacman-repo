@@ -1,0 +1,44 @@
+name: PR
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint and test scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: shellcheck
+        run: shellcheck -x scripts/*.sh tests/*.sh tests/bin/gh
+
+      - name: Run tests
+        run: bash tests/test-host.sh
+
+  check-arch:
+    name: Test scripts on Arch
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed base-devel git jq python
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run tests
+        run: bash tests/test-arch.sh
+
+  build-aur:
+    uses: ./.github/workflows/build-aur.yml
