@@ -1,0 +1,66 @@
+name: Build AUR packages (reusable)
+
+# Builds the pinned AUR versions that have no release yet. Runs AUR code, so
+# no job here may get a secret or write access.
+
+on:
+  workflow_call:
+    outputs:
+      has_builds:
+        description: "'true' if packages were built, as aur-<package>-<arch> artifacts"
+        value: ${{ jobs.plan.outputs.has_builds }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan AUR builds
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_builds: ${{ steps.plan.outputs.has_builds }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: List missing versions
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          matrix="$(scripts/build-pacman-repo.sh plan)"
+          echo "${matrix}" | jq .
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+          echo "has_builds=$(jq '.include | length > 0' <<< "${matrix}")" >> "$GITHUB_OUTPUT"
+
+  aur-build:
+    name: Build ${{ matrix.package }} (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.has_builds == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build package
+        env:
+          PACKAGE: ${{ matrix.package }}
+          COMMIT: ${{ matrix.commit }}
+          VERSION: ${{ matrix.version }}
+          PACMAN_ARGS: ${{ matrix.pacman_args }}
+        run: scripts/build-aur-package.sh "$PACKAGE" "$COMMIT" "$VERSION" aur-out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aur-${{ matrix.package }}-${{ matrix.arch }}
+          path: aur-out/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 7
