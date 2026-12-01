@@ -346,6 +346,105 @@ build_refuses_to_delete_packages() {
   assert_eq 15 "$(find "${T}/pkgs" -name '*.pkg.tar.zst' | wc -l)"
 }
 
+# ---------- smoke-test.sh ----------
+
+load_smoke_test() {
+  # shellcheck source=scripts/smoke-test.sh
+  source "${ROOT}/scripts/smoke-test.sh"
+}
+
+# compile_library <C code>
+compile_library() {
+  mkdir -p "${T}/root/usr/lib/demo"
+  gcc -shared -fPIC -Wl,-soname,libdemo.so.1 -x c - \
+    -o "${T}/root/usr/lib/demo/libdemo.so.1" <<< "$1"
+}
+
+# A program that uses a library, and a static one.
+compile_demo() {
+  mkdir -p "${T}/root/usr/bin"
+  compile_library 'int demo_value(void) { return 42; }'
+  gcc -x c - -x none "${T}/root/usr/lib/demo/libdemo.so.1" -Wl,-rpath,/usr/lib/demo \
+    -o "${T}/root/usr/bin/demo" \
+    <<< 'int demo_value(void); int main(void) { return demo_value() != 42; }'
+  gcc -static -x c - -o "${T}/root/usr/bin/demo-static" <<< 'int main(void) { return 0; }'
+}
+
+# Install the files in ${T}/root as a package named demo.
+install_demo() {
+  cat > "${T}/root/.PKGINFO" <<'INFO'
+pkgname = demo
+pkgbase = demo
+pkgver = 1.0-1
+pkgdesc = Test package
+url = https://example.com
+builddate = 1700000000
+packager = Test
+size = 0
+arch = any
+INFO
+  tar --zstd -cf "${T}/demo-1.0-1-any.pkg.tar.zst" -C "${T}/root" .PKGINFO usr
+  pacman -U --noconfirm "${T}/demo-1.0-1-any.pkg.tar.zst" > /dev/null 2>&1
+}
+
+# The control: none of the cases below may fail just because of the setup.
+smoke_accepts_working_binaries() {
+  load_smoke_test; compile_demo; install_demo
+  /usr/bin/demo
+  /usr/bin/demo-static
+  check_libraries demo
+  assert_eq "" "${REASONS[*]}"
+}
+
+smoke_detects_missing_library() {
+  load_smoke_test; compile_demo
+  rm "${T}/root/usr/lib/demo/libdemo.so.1"
+  install_demo
+  check_libraries demo
+  assert_contains "${REASONS[*]}" "/usr/bin/demo: "
+  assert_contains "${REASONS[*]}" "libdemo.so.1"
+}
+
+smoke_detects_missing_symbol() {
+  load_smoke_test; compile_demo
+  compile_library 'int other_value(void) { return 42; }'
+  install_demo
+  check_libraries demo
+  assert_contains "${REASONS[*]}" "/usr/bin/demo: "
+  assert_contains "${REASONS[*]}" "demo_value"
+}
+
+smoke_detects_damaged_library() {
+  load_smoke_test; compile_demo
+  : > "${T}/root/usr/lib/demo/libdemo.so.1"
+  install_demo
+  check_libraries demo
+  assert_contains "${REASONS[*]}" "/usr/bin/demo: "
+  assert_contains "${REASONS[*]}" "libdemo.so.1"
+}
+
+smoke_detects_other_architecture() {
+  load_smoke_test; compile_demo
+  # e_machine, at offset 18 of the ELF header: aarch64.
+  printf '\xb7\x00' | dd of="${T}/root/usr/bin/demo-static" bs=1 seek=18 conv=notrunc status=none
+  install_demo
+  check_libraries demo
+  assert_contains "${REASONS[*]}" "/usr/bin/demo-static: "
+}
+
+# The service starts with snapclientmpris.cli, the only module using zeroconf.
+smoke_imports_the_service_entry_point() {
+  local dir
+  load_smoke_test
+  dir="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/snapclientmpris"
+  mkdir -p "${dir}"
+  touch "${dir}/__init__.py" "${dir}/snapclientmpris.py" "${dir}/mpris.py"
+  echo "import missing_dependency" > "${dir}/cli.py"
+  check_modules snapclientmpris
+  rm -r "${dir}"
+  assert_contains "${REASONS[*]}" "missing_dependency"
+}
+
 run_tests \
   prepare_sets_pkgrel \
   prepare_rejects_other_version \
@@ -363,4 +462,10 @@ run_tests \
   build_rejects_missing_package \
   build_rejects_mislabeled_packages \
   build_starts_clean \
-  build_refuses_to_delete_packages
+  build_refuses_to_delete_packages \
+  smoke_accepts_working_binaries \
+  smoke_detects_missing_library \
+  smoke_detects_missing_symbol \
+  smoke_detects_damaged_library \
+  smoke_detects_other_architecture \
+  smoke_imports_the_service_entry_point
