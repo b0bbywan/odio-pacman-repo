@@ -12,7 +12,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 BUILD_REPO="${ROOT}/scripts/build-pacman-repo.sh"
 PATH="${ROOT}/tests/bin:${PATH}"
 SETUP_KEY="${ROOT}/scripts/setup-signing-key.sh"
-unset GH_OWNER PACMAN_REPO FAKE_GH_ERROR GPG_PRIVATE_KEY
+WATCH_AUR="${ROOT}/scripts/watch-aur.sh"
+unset GH_OWNER PACMAN_REPO FAKE_GH_ERROR GPG_PRIVATE_KEY GITHUB_SHA AUR_BASE_URL
+# Not the maintainer's git settings, such as commit signing.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 # Tests that use gpg set their own, so none can reach the real keyring.
 export GNUPGHOME=/nonexistent
 
@@ -409,6 +412,161 @@ key_creates_temporary() {
   stop_agents
 }
 
+# ---------- release ----------
+
+# Lay out build artifacts like actions/download-artifact does, one directory
+# for each.
+add_artifacts() {
+  local item
+  for item in \
+    aur-snapcast-x86_64/snapcast-0.35.0-1.1-x86_64 \
+    aur-snapcast-aarch64/snapcast-0.35.0-1.1-aarch64 \
+    aur-python-snapcast-x86_64/python-snapcast-2.3.6-1.1-any; do
+    mkdir -p "${T}/artifacts/${item%/*}"
+    echo built > "${T}/artifacts/${item}.pkg.tar.zst"
+  done
+}
+
+run_release() {
+  GITHUB_SHA=3333333333333333333333333333333333333333 \
+    run "${BUILD_REPO}" release --pins "${T}/pins.txt" --artifacts-dir "${T}/artifacts"
+}
+
+create_calls() { grep '^release create' "${FAKE_GH_DIR}/log" || true; }
+
+release_publishes_all_files_once() {
+  local call
+  setup_gh; write_pins; add_artifacts
+  run_release
+  assert_succeeds
+  assert_eq 2 "$(create_calls | wc -l)"
+
+  call="$(create_calls | grep '^release create snapcast-0.35.0-1.1 ')"
+  assert_contains "${call}" "${T}/artifacts/aur-snapcast-x86_64/snapcast-0.35.0-1.1-x86_64.pkg.tar.zst"
+  assert_contains "${call}" "${T}/artifacts/aur-snapcast-aarch64/snapcast-0.35.0-1.1-aarch64.pkg.tar.zst"
+  assert_contains "${call}" "--repo b0bbywan/odio-pacman-repo"
+  assert_contains "${call}" "--target 3333333333333333333333333333333333333333"
+  assert_contains "${call}" "--latest=false"
+  assert_contains "${call}" "${SNAPCAST_COMMIT}"
+
+  call="$(create_calls | grep '^release create python-snapcast-2.3.6-1.1 ')"
+  assert_contains "${call}" "${T}/artifacts/aur-python-snapcast-x86_64/python-snapcast-2.3.6-1.1-any.pkg.tar.zst"
+  assert_contains "${call}" "--latest=false"
+  assert_contains "${call}" "${PYTHON_COMMIT}"
+}
+
+release_skips_published() {
+  setup_gh; write_pins; add_artifacts; add_python_snapcast_release
+  run_release
+  assert_succeeds
+  assert_eq 1 "$(create_calls | wc -l)"
+  assert_contains "$(create_calls)" "release create snapcast-0.35.0-1.1 "
+}
+
+release_fails_if_file_missing() {
+  setup_gh; write_pins; add_artifacts
+  # The last package checked, so the others would already be published.
+  rm "${T}/artifacts/aur-python-snapcast-x86_64/python-snapcast-2.3.6-1.1-any.pkg.tar.zst"
+  run_release
+  assert_fails
+  assert_contains "${ERR}" python-snapcast-2.3.6-1.1-any.pkg.tar.zst
+  assert_eq "" "$(create_calls)"
+}
+
+# The build of a package must not provide the file of another one.
+release_only_uses_own_artifacts() {
+  local file=snapcast-0.35.0-1.1-aarch64.pkg.tar.zst
+  setup_gh; write_pins; add_artifacts
+  mv "${T}/artifacts/aur-snapcast-aarch64/${file}" "${T}/artifacts/aur-python-snapcast-x86_64/"
+  run_release
+  assert_fails
+  assert_contains "${ERR}" "${file}"
+  assert_eq "" "$(create_calls)"
+}
+
+release_fails_on_api_error() {
+  setup_gh; write_pins; add_artifacts
+  export FAKE_GH_ERROR=1
+  run_release
+  assert_fails
+  assert_contains "${ERR}" "HTTP 503"
+  assert_eq "" "$(create_calls)"
+}
+
+# ---------- watch-aur.sh ----------
+
+# Create a local AUR repository for a package, and print its HEAD.
+add_aur_repository() {
+  local dir="${T}/aur/$1.git"
+  git init --quiet "${dir}"
+  git -C "${dir}" -c user.name=test -c user.email=test@example.com \
+    commit --quiet --allow-empty -m "$1"
+  git -C "${dir}" rev-parse HEAD
+}
+
+# Pin both packages to their HEAD, unless a test changes it afterwards.
+setup_watch() {
+  setup_gh
+  SNAPCAST_HEAD="$(add_aur_repository snapcast)"
+  PYTHON_HEAD="$(add_aur_repository python-snapcast)"
+  printf '%s\n' "snapcast ${SNAPCAST_HEAD} 0.35.0-1.1" \
+    "python-snapcast ${PYTHON_HEAD} 2.3.6-1.1" > "${T}/pins.txt"
+  export AUR_BASE_URL="file://${T}/aur"
+}
+
+run_watch() { run "${WATCH_AUR}" "${T}/pins.txt"; }
+
+issue_calls() { grep '^issue create' "${FAKE_GH_DIR}/log" || true; }
+
+watch_opens_one_issue() {
+  local url state
+  setup_watch
+  sed -i "s/^snapcast .* /snapcast ${SNAPCAST_COMMIT} /" "${T}/pins.txt"
+  run_watch
+  assert_succeeds
+  assert_eq 1 "$(issue_calls | wc -l)"
+  assert_contains "$(issue_calls)" "--repo b0bbywan/odio-pacman-repo"
+  assert_contains "$(issue_calls)" "--title AUR update: snapcast ${SNAPCAST_HEAD}"
+  url="https://aur.archlinux.org/cgit/aur.git/diff/?h=snapcast&id=${SNAPCAST_HEAD}&id2=${SNAPCAST_COMMIT}"
+  assert_contains "$(cat "${FAKE_GH_DIR}/log")" "${url}"
+
+  for state in OPEN CLOSED; do
+    : > "${FAKE_GH_DIR}/log"
+    jq -n --arg title "AUR update: snapcast ${SNAPCAST_HEAD}" --arg state "${state}" \
+      '[{title: $title, state: $state}]' > "${FAKE_GH_DIR}/issues.json"
+    run_watch
+    assert_succeeds
+    assert_eq "" "$(issue_calls)"
+  done
+
+  # Another commit of the same package is another update.
+  : > "${FAKE_GH_DIR}/log"
+  jq -n --arg title "AUR update: snapcast ${PYTHON_COMMIT}" \
+    '[{title: $title, state: "OPEN"}]' > "${FAKE_GH_DIR}/issues.json"
+  run_watch
+  assert_succeeds
+  assert_eq 1 "$(issue_calls | wc -l)"
+}
+
+watch_ignores_current_pin() {
+  setup_watch
+  run_watch
+  assert_succeeds
+  assert_eq "" "$(issue_calls)"
+}
+
+watch_survives_unreachable_aur() {
+  setup_watch
+  sed -i "s/^python-snapcast .* /python-snapcast ${PYTHON_COMMIT} /" "${T}/pins.txt"
+  mv "${T}/aur/snapcast.git" "${T}/aur/moved.git"
+  run_watch
+  assert_succeeds
+  assert_contains "${OUT}" "::warning::"
+  assert_contains "${OUT}" "snapcast"
+  assert_eq 1 "$(issue_calls | wc -l)"
+  assert_contains "$(issue_calls)" "AUR update: python-snapcast ${PYTHON_HEAD}"
+}
+
 run_tests \
   plan_lists_missing_versions \
   plan_skips_published_versions \
@@ -428,4 +586,12 @@ run_tests \
   key_accepts_expected \
   key_rejects_unexpected \
   key_requires_secret \
-  key_creates_temporary
+  key_creates_temporary \
+  release_publishes_all_files_once \
+  release_skips_published \
+  release_fails_if_file_missing \
+  release_only_uses_own_artifacts \
+  release_fails_on_api_error \
+  watch_opens_one_issue \
+  watch_ignores_current_pin \
+  watch_survives_unreachable_aur

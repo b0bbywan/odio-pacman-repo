@@ -5,7 +5,9 @@
 # packages.
 #
 # Subcommands:
+#   pins        print the pinned AUR packages, once validated
 #   plan        print the AUR builds whose version is not published yet
+#   release     publish the AUR packages that were just built
 #   download    fetch every package and check it against its release
 #   build       sign the packages and create the pacman databases
 #
@@ -43,7 +45,9 @@ usage() {
 Usage: build-pacman-repo.sh <subcommand> [options]
 
 Subcommands:
+  pins        Print the pinned AUR packages, once validated
   plan        Print the missing AUR builds as a GitHub Actions matrix
+  release     Publish the AUR packages that were just built
   download    Fetch every package and check it against its release
   build       Sign the packages and create the pacman databases
 
@@ -163,6 +167,39 @@ aur_status() {
   echo published
 }
 
+# ---------- pins ----------
+
+cmd_pins_help() {
+  cat <<EOF
+Usage: build-pacman-repo.sh pins [--pins <FILE>]
+
+Validates the pins, then prints one "<package> <commit> <version>" line for
+each of them.
+
+Options:
+  --pins FILE   Pinned AUR packages (default: aur/pins.txt)
+EOF
+}
+
+cmd_pins() {
+  local pins="${PINS_DEFAULT}" entry name repo
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --pins)    [ $# -ge 2 ] || die "pins: $1 requires a value"; pins="$2"; shift 2 ;;
+      -h|--help) cmd_pins_help; return 0 ;;
+      *) die "pins: unknown option: $1" ;;
+    esac
+  done
+
+  load_pins "${pins}"
+  for entry in "${PACKAGES[@]}"; do
+    IFS=: read -r name repo _ _ <<< "${entry}"
+    if [ "${repo}" = AUR ]; then
+      echo "${name} ${PIN_COMMIT[${name}]} ${PIN_VERSION[${name}]}"
+    fi
+  done
+}
+
 # ---------- plan ----------
 
 cmd_plan_help() {
@@ -226,6 +263,82 @@ cmd_plan() {
   done
 
   jq -cs '{include: .}' <<< "${builds}"
+}
+
+# ---------- release ----------
+
+cmd_release_help() {
+  cat <<EOF
+Usage: build-pacman-repo.sh release --artifacts-dir <DIR> [--pins <FILE>]
+
+Creates one GitHub release for each pinned AUR version that has none, with
+all its files. Never changes an existing release, and creates none if a file
+is missing.
+
+Options:
+  --artifacts-dir DIR   Build artifacts, each in its own directory, named
+                        aur-<package>-<arch> (required)
+  --pins FILE           Pinned AUR packages (default: aur/pins.txt)
+
+Environment:
+  GITHUB_SHA   Commit to tag (required)
+EOF
+}
+
+# Set BUILT_FILES to the files of an AUR package. Each one must come from its
+# own artifact, so that a build cannot provide the file of another package.
+#   $1 artifacts directory   $2 package
+find_built_files() {
+  local name="$2" archs arch artifact path
+  archs="$(aur_archs "${name}")"
+  BUILT_FILES=()
+  for arch in ${archs}; do
+    artifact="aur-${name}-${arch}"
+    # "any" packages are built on x86_64, see plan.
+    [ "${arch}" != any ] || artifact="aur-${name}-x86_64"
+    path="$1/${artifact}/${name}-${PIN_VERSION[${name}]}-${arch}.pkg.tar.zst"
+    { [ -f "${path}" ] && [ ! -L "${path}" ]; } || die "${name}: missing ${path}"
+    BUILT_FILES+=("${path}")
+  done
+}
+
+cmd_release() {
+  local pins="${PINS_DEFAULT}" artifacts=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --artifacts-dir) [ $# -ge 2 ] || die "release: $1 requires a value"; artifacts="$2"; shift 2 ;;
+      --pins)          [ $# -ge 2 ] || die "release: $1 requires a value"; pins="$2"; shift 2 ;;
+      -h|--help)       cmd_release_help; return 0 ;;
+      *) die "release: unknown option: $1" ;;
+    esac
+  done
+  [ -n "${artifacts}" ] || die "release: --artifacts-dir is required"
+  [ -n "${GITHUB_SHA:-}" ] || die "release: GITHUB_SHA is not set"
+
+  load_pins "${pins}"
+
+  # First check every file, so that nothing is published if one is missing.
+  local entry name repo state tag
+  local -a missing=() BUILT_FILES=()
+  for entry in "${PACKAGES[@]}"; do
+    IFS=: read -r name repo _ _ <<< "${entry}"
+    [ "${repo}" = AUR ] || continue
+    state="$(aur_status "${name}")" || exit 1
+    if [ "${state}" = missing ]; then
+      find_built_files "${artifacts}" "${name}"
+      missing+=("${name}")
+    fi
+  done
+
+  for name in "${missing[@]}"; do
+    tag="${name}-${PIN_VERSION[${name}]}"
+    find_built_files "${artifacts}" "${name}"
+    echo "creating release ${tag}"
+    gh release create "${tag}" "${BUILT_FILES[@]}" \
+      --repo "${GH_OWNER}/${PACMAN_REPO}" --target "${GITHUB_SHA}" \
+      --title "${tag}" --latest=false \
+      --notes "Built from AUR commit https://aur.archlinux.org/cgit/aur.git/commit/?h=${name}&id=${PIN_COMMIT[${name}]}"
+  done
 }
 
 # ---------- download ----------
@@ -474,7 +587,7 @@ cmd_build() {
 # ---------- dispatch ----------
 
 case "${1:-}" in
-  plan|download|build)
+  pins|plan|release|download|build)
     cmd="$1"; shift
     "cmd_${cmd}" "$@"
     ;;
