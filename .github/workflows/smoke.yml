@@ -1,0 +1,51 @@
+name: Smoke test (reusable)
+
+# Runs package code, so no job here may get a secret or write access.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Smoke test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            image: archlinux:latest
+            pacman_args: ""
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: menci/archlinuxarm:latest
+            pacman_args: --disable-sandbox-filesystem
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      # No git here: checkout works without it, and any extra package could
+      # hide a missing dependency.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: b0bbywan/odio-framebuffer-ui
+          ref: main
+          path: kiosk
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site
+
+      - name: Test every package
+        env:
+          PACMAN_ARGS: ${{ matrix.pacman_args }}
+        run: scripts/smoke-test.sh site kiosk/packaging/arch/smoke-test.sh

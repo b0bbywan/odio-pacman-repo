@@ -68,6 +68,8 @@ jobs:
   assemble:
     name: Sign and assemble
     needs: fetch
+    # Not skipped because a job before fetch was.
+    if: ${{ !cancelled() && needs.fetch.result == 'success' }}
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest

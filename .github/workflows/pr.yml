@@ -44,9 +44,18 @@ jobs:
     uses: ./.github/workflows/build-aur.yml
 
   # No secrets: pull requests are signed with a temporary key.
+  # Explicit conditions: a skipped job, such as aur-build when there is nothing
+  # to build, could otherwise skip every job after it.
   assemble:
     needs: build-aur
+    if: ${{ !cancelled() && needs.build-aur.result == 'success' }}
     uses: ./.github/workflows/assemble.yml
     with:
       publish: false
       has_builds: ${{ needs.build-aur.outputs.has_builds }}
+
+  # Not a required check: a broken package must not block an unrelated change.
+  smoke:
+    needs: assemble
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
+    uses: ./.github/workflows/smoke.yml
