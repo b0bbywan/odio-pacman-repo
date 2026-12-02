@@ -4,6 +4,11 @@ name: Smoke test (reusable)
 
 on:
   workflow_call:
+    inputs:
+      site_id:
+        description: "ID of the site artifact from assemble.yml"
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -12,6 +17,7 @@ jobs:
   smoke:
     name: Smoke test (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +48,8 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: site
+          # An empty ID would download every artifact.
+          artifact-ids: ${{ inputs.site_id || 'missing' }}
           path: site
 
       - name: Test every package

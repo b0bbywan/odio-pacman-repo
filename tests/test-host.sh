@@ -13,6 +13,7 @@ BUILD_REPO="${ROOT}/scripts/build-pacman-repo.sh"
 PATH="${ROOT}/tests/bin:${PATH}"
 SETUP_KEY="${ROOT}/scripts/setup-signing-key.sh"
 WATCH_AUR="${ROOT}/scripts/watch-aur.sh"
+RENDER_SITE="${ROOT}/scripts/render-site.sh"
 unset GH_OWNER PACMAN_REPO FAKE_GH_ERROR GPG_PRIVATE_KEY GITHUB_SHA AUR_BASE_URL
 # Not the maintainer's git settings, such as commit signing.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
@@ -567,6 +568,30 @@ watch_survives_unreachable_aur() {
   assert_contains "$(issue_calls)" "AUR update: python-snapcast ${PYTHON_HEAD}"
 }
 
+# ---------- render-site.sh ----------
+
+site_has_pages() {
+  local text
+  mkdir -p "${T}/site"
+  echo key > "${T}/site/key.gpg"
+  run "${RENDER_SITE}" "${T}/site"
+  assert_succeeds
+  # Without the tags that pandoc adds to highlight code.
+  text="$(sed 's/<[^>]*>//g' "${T}/site/index.html")"
+  assert_contains "${text}" ED247AB368133B5802AF85FBB746A87BDD1FFD2F
+  assert_contains "${text}" "SigLevel = Required DatabaseOptional"
+  # shellcheck disable=SC2016
+  assert_contains "${text}" 'Server = https://pacman.odio.love/$arch'
+  assert_contains "$(cat "${T}/site/sitemap.xml")" "https://pacman.odio.love/"
+  # The site only has this page: a link to another file here would be broken.
+  assert_eq "" "$(grep -oE 'href="[^"]*"' "${T}/site/index.html" | grep -vE '"(https://|#)' || true)"
+  # Nothing else: Pages ignores a CNAME file when Actions deploys the site.
+  assert_eq "index.html
+key.gpg
+robots.txt
+sitemap.xml" "$(list_dir "${T}/site")"
+}
+
 run_tests \
   plan_lists_missing_versions \
   plan_skips_published_versions \
@@ -594,4 +619,5 @@ run_tests \
   release_fails_on_api_error \
   watch_opens_one_issue \
   watch_ignores_current_pin \
-  watch_survives_unreachable_aur
+  watch_survives_unreachable_aur \
+  site_has_pages
