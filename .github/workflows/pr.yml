@@ -10,13 +10,14 @@ jobs:
   check:
     name: Lint and test scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Install shellcheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Install shellcheck and pandoc
+        run: sudo apt-get update && sudo apt-get install -y shellcheck pandoc
 
       - name: shellcheck
         run: shellcheck -x scripts/*.sh tests/*.sh tests/bin/gh
@@ -27,6 +28,7 @@ jobs:
   check-arch:
     name: Test scripts on Arch
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
       image: archlinux:latest
     steps:
@@ -48,7 +50,7 @@ jobs:
   # to build, could otherwise skip every job after it.
   assemble:
     needs: build-aur
-    if: ${{ !cancelled() && needs.build-aur.result == 'success' }}
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     uses: ./.github/workflows/assemble.yml
     with:
       publish: false
@@ -59,3 +61,5 @@ jobs:
     needs: assemble
     if: ${{ !cancelled() && needs.assemble.result == 'success' }}
     uses: ./.github/workflows/smoke.yml
+    with:
+      site_id: ${{ needs.assemble.outputs.site_id }}

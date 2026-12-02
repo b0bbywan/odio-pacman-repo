@@ -1,0 +1,162 @@
+name: Update pacman repository
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "aur/**"
+      - "scripts/**"
+      - ".github/workflows/**"
+      - "README.md"
+
+  # By hand, or from odio-apt-repo after a release and on its schedule. No
+  # schedule here: GitHub can disable a scheduled workflow in an inactive
+  # repository, and could then no longer dispatch it.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # By branch: a run elsewhere must not replace a pending publication. Only
+  # main publishes.
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+# Jobs that follow a job that can be skipped have an explicit condition:
+# otherwise, they would be skipped too. A failed job still stops them, and so
+# does a cancelled one, which is what a job becomes when it times out.
+jobs:
+  build-aur:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-aur.yml
+
+  aur-release:
+    name: Publish AUR packages
+    needs: build-aur
+    if: needs.build-aur.outputs.has_builds == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # One step and one directory for each artifact, so that a build cannot
+      # replace the file of another one. Not "aur-*": the action adds no
+      # directory when only one artifact matches. No match is not an error
+      # here: the release step fails if a file it needs is missing.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: aur-snapcast-x86_64
+          path: artifacts/aur-snapcast-x86_64
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: aur-snapcast-aarch64
+          path: artifacts/aur-snapcast-aarch64
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: aur-python-snapcast-x86_64
+          path: artifacts/aur-python-snapcast-x86_64
+
+      - name: Create releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/build-pacman-repo.sh release --artifacts-dir artifacts
+
+  assemble:
+    needs: [build-aur, aur-release]
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/assemble.yml
+    with:
+      publish: true
+      has_builds: ${{ needs.build-aur.outputs.has_builds }}
+    secrets:
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+
+  # Not in the deploy job: deploy-pages can miss an artifact that was just
+  # uploaded, and fails if a re-run uploads a second one with the same name.
+  pages:
+    name: Prepare the site
+    needs: assemble
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      artifact_name: ${{ steps.name.outputs.artifact_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install pandoc
+        run: sudo apt-get update && sudo apt-get install -y pandoc
+
+      # By ID: an artifact with the same name cannot replace it. An empty ID
+      # would download every artifact, so make it an invalid one.
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.site_id || 'missing' }}
+          path: site
+
+      - name: Add web pages
+        run: scripts/render-site.sh site
+
+      - name: Name the Pages artifact
+        id: name
+        run: echo "artifact_name=github-pages-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          name: ${{ steps.name.outputs.artifact_name }}
+          path: site/
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: pages
+    if: ${{ !cancelled() && needs.pages.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # The name comes from the pages job: when only this job is re-run, the
+      # artifact is still the one from the first attempt.
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.pages.outputs.artifact_name }}
+
+  # Runs alongside deploy: a broken package must not hold back the others.
+  smoke:
+    needs: assemble
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
+    uses: ./.github/workflows/smoke.yml
+    with:
+      site_id: ${{ needs.assemble.outputs.site_id }}
+
+  watch-aur:
+    name: Watch AUR recipes
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Open an issue for each new commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/watch-aur.sh

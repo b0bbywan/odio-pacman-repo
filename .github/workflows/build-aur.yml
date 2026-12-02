@@ -17,6 +17,7 @@ jobs:
   plan:
     name: Plan AUR builds
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       has_builds: ${{ steps.plan.outputs.has_builds }}
@@ -40,6 +41,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.has_builds == 'true'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}

@@ -15,6 +15,10 @@ on:
         description: "'true' if build-aur.yml built packages in this run"
         type: string
         required: true
+    outputs:
+      site_id:
+        description: "ID of the site artifact"
+        value: ${{ jobs.assemble.outputs.site_id }}
     secrets:
       GPG_PRIVATE_KEY:
         description: "Signing key without a passphrase, only for publishing"
@@ -27,6 +31,7 @@ jobs:
   fetch:
     name: Fetch packages
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     container:
       image: archlinux:latest
     steps:
@@ -71,6 +76,9 @@ jobs:
     # Not skipped because a job before fetch was.
     if: ${{ !cancelled() && needs.fetch.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      site_id: ${{ steps.site.outputs.artifact-id }}
     container:
       image: archlinux:latest
     steps:
@@ -113,6 +121,7 @@ jobs:
         run: scripts/build-pacman-repo.sh build --gpg-key-id "$FINGERPRINT"
 
       - uses: actions/upload-artifact@v7
+        id: site
         with:
           name: site
           path: site/
